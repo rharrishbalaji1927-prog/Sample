@@ -1,5 +1,5 @@
 /**
- * Kinetic Bobbin - Momentum-Based Crank System
+ * Kinetic Bobbin - Thread Winding, Spool Capacity & Tension System
  * States: MENU, PLAYING, PAUSE, WON, LOST
  */
 
@@ -18,6 +18,10 @@
   const OPTIMAL_MIN_SPEED = 2.5;
   const OPTIMAL_MAX_SPEED = 5.8;
 
+  // Thread tension thresholds
+  const TENSION_LOW_MAX = 0.25;
+  const TENSION_EXCESSIVE_MIN = 0.75;
+
   const GAME_STATE = Object.freeze({
     MENU: 'MENU',
     PLAYING: 'PLAYING',
@@ -30,6 +34,12 @@
     STALLED: 'STALLED',
     LOW: 'INSUFFICIENT',
     OPTIMAL: 'OPTIMAL',
+    EXCESSIVE: 'EXCESSIVE',
+  });
+
+  const TENSION_STATUS = Object.freeze({
+    LOW: 'LOW',
+    NORMAL: 'NORMAL',
     EXCESSIVE: 'EXCESSIVE',
   });
 
@@ -59,7 +69,10 @@
     draggingCrank: false,
     lastPointerAngle: 0,
     bobbinEngaged: false,
-    tension: 0,
+    tension: 0.35,
+    tensionStatus: TENSION_STATUS.NORMAL,
+    spoolCapacity: 100, // 100% -> 0% as thread is consumed
+    threadOffset: 0,
     momentumStatus: MOMENTUM_STATUS.STALLED,
     warningShake: 0,
   };
@@ -175,7 +188,10 @@
     bobbinMech.alignmentPulse = 0;
     bobbinMech.draggingCrank = false;
     bobbinMech.bobbinEngaged = false;
-    bobbinMech.tension = 0;
+    bobbinMech.tension = 0.35;
+    bobbinMech.tensionStatus = TENSION_STATUS.NORMAL;
+    bobbinMech.spoolCapacity = 100;
+    bobbinMech.threadOffset = 0;
     bobbinMech.momentumStatus = MOMENTUM_STATUS.STALLED;
     bobbinMech.warningShake = 0;
     switchBtn.isOn = false;
@@ -212,7 +228,6 @@
       if (bobbinMech.draggingCrank) {
         const currentAngle = Math.atan2(pos.y - bobbinMech.y, pos.x - bobbinMech.x);
         const delta = getAngleDiff(currentAngle, bobbinMech.lastPointerAngle);
-        // Blend pointer angular delta into momentum-based velocity
         const targetVel = clamp(delta * 42, -MAX_SPEED, MAX_SPEED);
         bobbinMech.angularVelocity += (targetVel - bobbinMech.angularVelocity) * 0.45;
         bobbinMech.lastPointerAngle = currentAngle;
@@ -348,7 +363,6 @@
     } else if (rotateRight) {
       bobbinMech.angularVelocity += CRANK_ACCEL * dt;
     } else if (!bobbinMech.draggingCrank) {
-      // Natural friction & momentum retention
       const frictionFactor = Math.exp(-CRANK_FRICTION * dt);
       bobbinMech.angularVelocity *= frictionFactor;
       if (Math.abs(bobbinMech.angularVelocity) < 0.02) {
@@ -356,13 +370,11 @@
       }
     }
 
-    // Enforce speed limits
     bobbinMech.angularVelocity = clamp(bobbinMech.angularVelocity, -MAX_SPEED, MAX_SPEED);
-
-    // Integrate angle
     bobbinMech.angle += bobbinMech.angularVelocity * dt;
+    bobbinMech.threadOffset = (bobbinMech.threadOffset + bobbinMech.angularVelocity * 22 * dt) % 24;
 
-    // 2. Evaluate momentum status
+    // 2. Momentum status
     const speed = Math.abs(bobbinMech.angularVelocity);
     if (speed < STALL_THRESHOLD) {
       bobbinMech.momentumStatus = MOMENTUM_STATUS.STALLED;
@@ -374,14 +386,62 @@
       bobbinMech.momentumStatus = MOMENTUM_STATUS.EXCESSIVE;
     }
 
-    // Warning shake on excessive speed
+    // 3. Thread tension dynamics
+    let tensionDelta = -0.12 * dt; // natural relaxation
+    if (bobbinMech.bobbinEngaged) {
+      tensionDelta += 0.34 * dt;
+    }
     if (bobbinMech.momentumStatus === MOMENTUM_STATUS.EXCESSIVE) {
+      tensionDelta += 0.42 * dt;
+    } else if (bobbinMech.momentumStatus === MOMENTUM_STATUS.OPTIMAL) {
+      tensionDelta += 0.06 * dt;
+    }
+
+    bobbinMech.tension = clamp(bobbinMech.tension + tensionDelta, 0, 1);
+
+    if (bobbinMech.tension < TENSION_LOW_MAX) {
+      bobbinMech.tensionStatus = TENSION_STATUS.LOW;
+    } else if (bobbinMech.tension <= TENSION_EXCESSIVE_MIN) {
+      bobbinMech.tensionStatus = TENSION_STATUS.NORMAL;
+    } else {
+      bobbinMech.tensionStatus = TENSION_STATUS.EXCESSIVE;
+    }
+
+    // Snap thread if tension hits maximum
+    if (bobbinMech.tension >= 1) {
+      setState(GAME_STATE.LOST);
+      return;
+    }
+
+    // Warning shake on excessive speed or excessive tension
+    if (
+      bobbinMech.momentumStatus === MOMENTUM_STATUS.EXCESSIVE ||
+      bobbinMech.tensionStatus === TENSION_STATUS.EXCESSIVE
+    ) {
       bobbinMech.warningShake = Math.min(1, bobbinMech.warningShake + dt * 5);
     } else {
       bobbinMech.warningShake = Math.max(0, bobbinMech.warningShake - dt * 5);
     }
 
-    // 3. Alignment detection
+    // 4. Spool capacity consumption (controlled winding consumes thread consistently)
+    if (speed >= STALL_THRESHOLD) {
+      let efficiency = 1.0;
+      if (bobbinMech.momentumStatus === MOMENTUM_STATUS.LOW) efficiency = 0.4;
+      if (bobbinMech.tensionStatus === TENSION_STATUS.LOW) efficiency *= 0.5;
+      if (bobbinMech.momentumStatus === MOMENTUM_STATUS.OPTIMAL && bobbinMech.tensionStatus === TENSION_STATUS.NORMAL) {
+        efficiency = 1.35;
+      }
+
+      const consumed = speed * 1.4 * efficiency * dt;
+      bobbinMech.spoolCapacity = Math.max(0, bobbinMech.spoolCapacity - consumed);
+
+      if (bobbinMech.spoolCapacity <= 0) {
+        setState(GAME_STATE.WON);
+        return;
+      }
+    }
+
+    // 5. Alignment detection
     const diff = Math.abs(getAngleDiff(bobbinMech.angle, bobbinMech.targetAngle));
     bobbinMech.isAligned = diff <= ALIGNMENT_TOLERANCE;
 
@@ -389,13 +449,6 @@
       bobbinMech.alignmentPulse = Math.min(1, bobbinMech.alignmentPulse + dt * 4);
     } else {
       bobbinMech.alignmentPulse = Math.max(0, bobbinMech.alignmentPulse - dt * 4);
-    }
-
-    // 4. Bobbin tension
-    if (bobbinMech.bobbinEngaged) {
-      bobbinMech.tension = Math.min(1, bobbinMech.tension + dt * 0.85);
-    } else {
-      bobbinMech.tension = Math.max(0, bobbinMech.tension - dt * 0.55);
     }
   }
 
@@ -515,13 +568,21 @@
     ctx.fillRect(bobbinMech.x - 42, bobbinMech.y + 60, 84, benchY - (bobbinMech.y + 60) + 6);
     ctx.strokeRect(bobbinMech.x - 42, bobbinMech.y + 60, 84, benchY - (bobbinMech.y + 60) + 6);
 
-    // Thread line
-    ctx.strokeStyle = bobbinMech.bobbinEngaged ? '#f2c94c' : 'rgba(245, 220, 180, 0.6)';
-    ctx.lineWidth = 2.5;
+    // Animated Thread Line
+    let threadColor = '#f2c94c';
+    if (bobbinMech.tensionStatus === TENSION_STATUS.LOW) threadColor = 'rgba(245, 220, 180, 0.55)';
+    if (bobbinMech.tensionStatus === TENSION_STATUS.EXCESSIVE) threadColor = '#eb5757';
+
+    ctx.save();
+    ctx.strokeStyle = threadColor;
+    ctx.lineWidth = bobbinMech.tensionStatus === TENSION_STATUS.EXCESSIVE ? 3.5 : 2.5;
+    ctx.setLineDash([12, 12]);
+    ctx.lineDashOffset = -bobbinMech.threadOffset;
     ctx.beginPath();
     ctx.moveTo(x - spoolRadius * 0.65, y - 20);
     ctx.lineTo(x - spoolRadius * 0.65, 95);
     ctx.stroke();
+    ctx.restore();
 
     ctx.save();
     ctx.translate(x, y);
@@ -577,14 +638,18 @@
     ctx.arc(0, 0, spoolRadius + 10, 0, Math.PI * 2);
     ctx.fill();
 
+    // Thread spool radius shrinks slightly as capacity is consumed
+    const capacityRatio = bobbinMech.spoolCapacity / 100;
+    const currentThreadRadius = axleRadius + 12 + (spoolRadius - 20 - axleRadius) * capacityRatio;
+
     ctx.fillStyle = bobbinMech.bobbinEngaged ? '#d9822b' : '#a65c2e';
     ctx.beginPath();
-    ctx.arc(0, 0, spoolRadius - 8, 0, Math.PI * 2);
+    ctx.arc(0, 0, currentThreadRadius, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.strokeStyle = 'rgba(255, 224, 178, 0.22)';
+    ctx.strokeStyle = 'rgba(255, 224, 178, 0.25)';
     ctx.lineWidth = 2;
-    for (let r = axleRadius + 12; r < spoolRadius - 12; r += 9) {
+    for (let r = axleRadius + 12; r < currentThreadRadius; r += 8) {
       ctx.beginPath();
       ctx.arc(0, 0, r, 0, Math.PI * 2);
       ctx.stroke();
@@ -642,9 +707,6 @@
     ctx.restore();
   }
 
-  /**
-   * Draws the visual Momentum & Winding Speed Indicator on the left side of the workshop.
-   */
   function drawMomentumGauge() {
     const gx = 90;
     const gy = 390;
@@ -657,8 +719,6 @@
     const optMaxRatio = OPTIMAL_MAX_SPEED / MAX_SPEED;
 
     ctx.save();
-
-    // Panel background
     ctx.fillStyle = 'rgba(20, 15, 12, 0.8)';
     ctx.strokeStyle = 'rgba(255, 214, 165, 0.2)';
     ctx.lineWidth = 1.5;
@@ -667,21 +727,17 @@
     ctx.fill();
     ctx.stroke();
 
-    // Title
     ctx.fillStyle = 'rgba(255, 232, 198, 0.85)';
     ctx.font = '600 13px system-ui, sans-serif';
     ctx.textAlign = 'left';
     ctx.fillText('CRANK MOMENTUM', gx, gy - 16);
 
-    // Track
     ctx.fillStyle = '#140f0c';
     ctx.fillRect(gx, gy, gw, gh);
 
-    // Optimal zone highlight
     ctx.fillStyle = 'rgba(111, 207, 151, 0.25)';
     ctx.fillRect(gx + gw * optMinRatio, gy, gw * (optMaxRatio - optMinRatio), gh);
 
-    // Optimal zone border ticks
     ctx.strokeStyle = '#6fcf97';
     ctx.lineWidth = 2;
     ctx.beginPath();
@@ -691,7 +747,6 @@
     ctx.lineTo(gx + gw * optMaxRatio, gy + gh + 3);
     ctx.stroke();
 
-    // Fill bar color based on status
     let statusColor = '#828282';
     let statusText = 'STALLED';
     if (bobbinMech.momentumStatus === MOMENTUM_STATUS.LOW) {
@@ -708,7 +763,6 @@
     ctx.fillStyle = statusColor;
     ctx.fillRect(gx, gy + 3, gw * ratio, gh - 6);
 
-    // Status label
     ctx.fillStyle = statusColor;
     ctx.font = '700 13px system-ui, sans-serif';
     ctx.fillText(statusText, gx, gy + gh + 22);
@@ -717,6 +771,73 @@
     ctx.textAlign = 'right';
     ctx.font = '500 12px system-ui, sans-serif';
     ctx.fillText(`${speed.toFixed(1)} rad/s`, gx + gw, gy + gh + 22);
+    ctx.restore();
+  }
+
+  /**
+   * Draws the Thread Tension Meter & Spool Capacity panel on the right side.
+   */
+  function drawTensionAndSpoolMeter() {
+    const gx = 930;
+    const gy = 260;
+    const gw = 260;
+    const gh = 22;
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(20, 15, 12, 0.8)';
+    ctx.strokeStyle = 'rgba(255, 214, 165, 0.2)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.roundRect(gx - 16, gy - 42, gw + 32, 155, 8);
+    ctx.fill();
+    ctx.stroke();
+
+    // Tension header
+    ctx.fillStyle = 'rgba(255, 232, 198, 0.85)';
+    ctx.font = '600 13px system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText('THREAD TENSION', gx, gy - 16);
+
+    ctx.fillStyle = '#140f0c';
+    ctx.fillRect(gx, gy, gw, gh);
+
+    // Normal tension zone
+    ctx.fillStyle = 'rgba(111, 207, 151, 0.22)';
+    ctx.fillRect(gx + gw * TENSION_LOW_MAX, gy, gw * (TENSION_EXCESSIVE_MIN - TENSION_LOW_MAX), gh);
+
+    let tColor = '#6fcf97';
+    let tLabel = 'NORMAL TENSION';
+    if (bobbinMech.tensionStatus === TENSION_STATUS.LOW) {
+      tColor = '#f2c94c';
+      tLabel = 'LOW TENSION (SLACK)';
+    } else if (bobbinMech.tensionStatus === TENSION_STATUS.EXCESSIVE) {
+      tColor = '#eb5757';
+      tLabel = 'EXCESSIVE TENSION!';
+    }
+
+    ctx.fillStyle = tColor;
+    ctx.fillRect(gx, gy + 3, gw * bobbinMech.tension, gh - 6);
+
+    ctx.fillStyle = tColor;
+    ctx.font = '700 13px system-ui, sans-serif';
+    ctx.fillText(tLabel, gx, gy + gh + 22);
+
+    // Spool Capacity bar
+    const sy = gy + 66;
+    ctx.fillStyle = 'rgba(255, 232, 198, 0.85)';
+    ctx.font = '600 13px system-ui, sans-serif';
+    ctx.fillText('SPOOL CAPACITY', gx, sy - 10);
+
+    ctx.fillStyle = '#140f0c';
+    ctx.fillRect(gx, sy, gw, 16);
+
+    ctx.fillStyle = '#e0a96d';
+    ctx.fillRect(gx, sy + 2, gw * (bobbinMech.spoolCapacity / 100), 12);
+
+    ctx.fillStyle = 'rgba(255, 232, 198, 0.7)';
+    ctx.textAlign = 'right';
+    ctx.font = '500 12px system-ui, sans-serif';
+    ctx.fillText(`${Math.ceil(bobbinMech.spoolCapacity)}%`, gx + gw, sy - 10);
 
     ctx.restore();
   }
@@ -833,6 +954,7 @@
     if (state.current === GAME_STATE.PLAYING || state.current === GAME_STATE.PAUSE) {
       drawKineticBobbin();
       drawMomentumGauge();
+      drawTensionAndSpoolMeter();
       drawSwitch();
       drawHUD();
     }
