@@ -1,5 +1,5 @@
 /**
- * Kinetic Bobbin - Central Kinetic Bobbin Mechanism
+ * Kinetic Bobbin - Momentum-Based Crank System
  * States: MENU, PLAYING, PAUSE, WON, LOST
  */
 
@@ -8,7 +8,15 @@
 
   const LOGICAL_WIDTH = 1280;
   const LOGICAL_HEIGHT = 720;
-  const ALIGNMENT_TOLERANCE = 0.16; // ~9 degrees
+  const ALIGNMENT_TOLERANCE = 0.16;
+
+  // Rotational physics & winding constants (rad/s)
+  const CRANK_ACCEL = 7.5;
+  const CRANK_FRICTION = 1.65;
+  const MAX_SPEED = 10.0;
+  const STALL_THRESHOLD = 0.45;
+  const OPTIMAL_MIN_SPEED = 2.5;
+  const OPTIMAL_MAX_SPEED = 5.8;
 
   const GAME_STATE = Object.freeze({
     MENU: 'MENU',
@@ -16,6 +24,13 @@
     PAUSE: 'PAUSE',
     WON: 'WON',
     LOST: 'LOST',
+  });
+
+  const MOMENTUM_STATUS = Object.freeze({
+    STALLED: 'STALLED',
+    LOW: 'INSUFFICIENT',
+    OPTIMAL: 'OPTIMAL',
+    EXCESSIVE: 'EXCESSIVE',
   });
 
   const canvas = document.getElementById('game-canvas');
@@ -28,7 +43,6 @@
     restartEnd: { x: LOGICAL_WIDTH / 2 - 110, y: 400, w: 220, h: 56, label: 'PLAY AGAIN' },
   };
 
-  // Central Kinetic Bobbin Mechanism
   const bobbinMech = {
     x: LOGICAL_WIDTH / 2,
     y: 410,
@@ -39,16 +53,17 @@
     crankHandleRadius: 16,
     angle: 0,
     angularVelocity: 0,
-    targetAngle: -Math.PI / 4, // Initial alignment target
+    targetAngle: -Math.PI / 4,
     isAligned: false,
     alignmentPulse: 0,
     draggingCrank: false,
     lastPointerAngle: 0,
     bobbinEngaged: false,
     tension: 0,
+    momentumStatus: MOMENTUM_STATUS.STALLED,
+    warningShake: 0,
   };
 
-  // Secondary workshop switch
   const switchBtn = { x: 1020, y: 495, w: 84, h: 46, isOn: false };
 
   const input = {
@@ -126,14 +141,15 @@
     return dx * dx + dy * dy <= radius * radius;
   }
 
-  /**
-   * Shortest signed angular distance between two angles in [-PI, PI].
-   */
   function getAngleDiff(a, b) {
     let diff = (a - b) % (Math.PI * 2);
     if (diff > Math.PI) diff -= Math.PI * 2;
     if (diff < -Math.PI) diff += Math.PI * 2;
     return diff;
+  }
+
+  function clamp(val, min, max) {
+    return Math.max(min, Math.min(max, val));
   }
 
   function getCrankHandlePos() {
@@ -160,6 +176,8 @@
     bobbinMech.draggingCrank = false;
     bobbinMech.bobbinEngaged = false;
     bobbinMech.tension = 0;
+    bobbinMech.momentumStatus = MOMENTUM_STATUS.STALLED;
+    bobbinMech.warningShake = 0;
     switchBtn.isOn = false;
     setState(GAME_STATE.PLAYING);
   }
@@ -194,8 +212,9 @@
       if (bobbinMech.draggingCrank) {
         const currentAngle = Math.atan2(pos.y - bobbinMech.y, pos.x - bobbinMech.x);
         const delta = getAngleDiff(currentAngle, bobbinMech.lastPointerAngle);
-        bobbinMech.angle += delta;
-        bobbinMech.angularVelocity = delta * 60;
+        // Blend pointer angular delta into momentum-based velocity
+        const targetVel = clamp(delta * 42, -MAX_SPEED, MAX_SPEED);
+        bobbinMech.angularVelocity += (targetVel - bobbinMech.angularVelocity) * 0.45;
         bobbinMech.lastPointerAngle = currentAngle;
       } else {
         const handle = getCrankHandlePos();
@@ -320,23 +339,49 @@
 
     if (state.current !== GAME_STATE.PLAYING) return;
 
-    // Keyboard crank rotation
+    // 1. Rotational acceleration from keyboard
     const rotateLeft = input.keys.has('KeyA') || input.keys.has('ArrowLeft');
     const rotateRight = input.keys.has('KeyD') || input.keys.has('ArrowRight');
 
     if (rotateLeft) {
-      bobbinMech.angularVelocity = -2.6;
+      bobbinMech.angularVelocity -= CRANK_ACCEL * dt;
     } else if (rotateRight) {
-      bobbinMech.angularVelocity = 2.6;
+      bobbinMech.angularVelocity += CRANK_ACCEL * dt;
     } else if (!bobbinMech.draggingCrank) {
-      bobbinMech.angularVelocity *= Math.pow(0.04, dt);
+      // Natural friction & momentum retention
+      const frictionFactor = Math.exp(-CRANK_FRICTION * dt);
+      bobbinMech.angularVelocity *= frictionFactor;
+      if (Math.abs(bobbinMech.angularVelocity) < 0.02) {
+        bobbinMech.angularVelocity = 0;
+      }
     }
 
-    if (!bobbinMech.draggingCrank) {
-      bobbinMech.angle += bobbinMech.angularVelocity * dt;
+    // Enforce speed limits
+    bobbinMech.angularVelocity = clamp(bobbinMech.angularVelocity, -MAX_SPEED, MAX_SPEED);
+
+    // Integrate angle
+    bobbinMech.angle += bobbinMech.angularVelocity * dt;
+
+    // 2. Evaluate momentum status
+    const speed = Math.abs(bobbinMech.angularVelocity);
+    if (speed < STALL_THRESHOLD) {
+      bobbinMech.momentumStatus = MOMENTUM_STATUS.STALLED;
+    } else if (speed < OPTIMAL_MIN_SPEED) {
+      bobbinMech.momentumStatus = MOMENTUM_STATUS.LOW;
+    } else if (speed <= OPTIMAL_MAX_SPEED) {
+      bobbinMech.momentumStatus = MOMENTUM_STATUS.OPTIMAL;
+    } else {
+      bobbinMech.momentumStatus = MOMENTUM_STATUS.EXCESSIVE;
     }
 
-    // Alignment detection
+    // Warning shake on excessive speed
+    if (bobbinMech.momentumStatus === MOMENTUM_STATUS.EXCESSIVE) {
+      bobbinMech.warningShake = Math.min(1, bobbinMech.warningShake + dt * 5);
+    } else {
+      bobbinMech.warningShake = Math.max(0, bobbinMech.warningShake - dt * 5);
+    }
+
+    // 3. Alignment detection
     const diff = Math.abs(getAngleDiff(bobbinMech.angle, bobbinMech.targetAngle));
     bobbinMech.isAligned = diff <= ALIGNMENT_TOLERANCE;
 
@@ -346,7 +391,7 @@
       bobbinMech.alignmentPulse = Math.max(0, bobbinMech.alignmentPulse - dt * 4);
     }
 
-    // Bobbin tension
+    // 4. Bobbin tension
     if (bobbinMech.bobbinEngaged) {
       bobbinMech.tension = Math.min(1, bobbinMech.tension + dt * 0.85);
     } else {
@@ -455,17 +500,22 @@
   // --- Central Kinetic Bobbin Mechanism ---
 
   function drawKineticBobbin() {
-    const { x, y, outerRadius, spoolRadius, axleRadius, crankLength, crankHandleRadius } = bobbinMech;
+    const shakeX = bobbinMech.warningShake > 0 ? Math.sin(state.time * 55) * 3 * bobbinMech.warningShake : 0;
+    const shakeY = bobbinMech.warningShake > 0 ? Math.cos(state.time * 48) * 2 * bobbinMech.warningShake : 0;
+
+    const x = bobbinMech.x + shakeX;
+    const y = bobbinMech.y + shakeY;
+    const { outerRadius, spoolRadius, axleRadius, crankLength, crankHandleRadius } = bobbinMech;
     const benchY = LOGICAL_HEIGHT * 0.78;
 
-    // 1. Mounting pedestal to workbench
+    // Mounting pedestal
     ctx.fillStyle = '#2d231d';
     ctx.strokeStyle = '#5c4738';
     ctx.lineWidth = 3;
-    ctx.fillRect(x - 42, y + 60, 84, benchY - (y + 60) + 6);
-    ctx.strokeRect(x - 42, y + 60, 84, benchY - (y + 60) + 6);
+    ctx.fillRect(bobbinMech.x - 42, bobbinMech.y + 60, 84, benchY - (bobbinMech.y + 60) + 6);
+    ctx.strokeRect(bobbinMech.x - 42, bobbinMech.y + 60, 84, benchY - (bobbinMech.y + 60) + 6);
 
-    // 2. Thread line leading up to workshop guide eyelet
+    // Thread line
     ctx.strokeStyle = bobbinMech.bobbinEngaged ? '#f2c94c' : 'rgba(245, 220, 180, 0.6)';
     ctx.lineWidth = 2.5;
     ctx.beginPath();
@@ -473,17 +523,16 @@
     ctx.lineTo(x - spoolRadius * 0.65, 95);
     ctx.stroke();
 
-    // 3. Outer Alignment Ring & Target Zone
     ctx.save();
     ctx.translate(x, y);
 
+    // Outer Alignment Ring
     ctx.strokeStyle = 'rgba(255, 220, 175, 0.14)';
     ctx.lineWidth = 10;
     ctx.beginPath();
     ctx.arc(0, 0, outerRadius, 0, Math.PI * 2);
     ctx.stroke();
 
-    // Target alignment arc
     const targetColor = bobbinMech.isAligned ? '#6fcf97' : '#f2994a';
     ctx.strokeStyle = targetColor;
     ctx.lineWidth = 12;
@@ -491,7 +540,6 @@
     ctx.arc(0, 0, outerRadius, bobbinMech.targetAngle - ALIGNMENT_TOLERANCE, bobbinMech.targetAngle + ALIGNMENT_TOLERANCE);
     ctx.stroke();
 
-    // Target notch marker
     const tx = Math.cos(bobbinMech.targetAngle) * (outerRadius + 16);
     const ty = Math.sin(bobbinMech.targetAngle) * (outerRadius + 16);
     ctx.fillStyle = targetColor;
@@ -499,7 +547,6 @@
     ctx.arc(tx, ty, 6, 0, Math.PI * 2);
     ctx.fill();
 
-    // Alignment glow pulse
     if (bobbinMech.alignmentPulse > 0) {
       ctx.strokeStyle = `rgba(111, 207, 151, ${bobbinMech.alignmentPulse * 0.55})`;
       ctx.lineWidth = 6 + bobbinMech.alignmentPulse * 6;
@@ -508,11 +555,10 @@
       ctx.stroke();
     }
 
-    // 4. Rotating Gear / Ratchet Ring + Thread Spool + Central Axle
+    // Rotating assembly
     ctx.save();
     ctx.rotate(bobbinMech.angle);
 
-    // Gear teeth
     const teeth = 16;
     ctx.fillStyle = '#4a3a2f';
     for (let i = 0; i < teeth; i++) {
@@ -522,7 +568,6 @@
       ctx.restore();
     }
 
-    // Spool outer brass flange
     const flangeGrad = ctx.createRadialGradient(0, 0, axleRadius, 0, 0, spoolRadius + 10);
     flangeGrad.addColorStop(0, '#8c6239');
     flangeGrad.addColorStop(0.75, '#b8864b');
@@ -532,13 +577,11 @@
     ctx.arc(0, 0, spoolRadius + 10, 0, Math.PI * 2);
     ctx.fill();
 
-    // Wound thread coils
     ctx.fillStyle = bobbinMech.bobbinEngaged ? '#d9822b' : '#a65c2e';
     ctx.beginPath();
     ctx.arc(0, 0, spoolRadius - 8, 0, Math.PI * 2);
     ctx.fill();
 
-    // Thread texture rings
     ctx.strokeStyle = 'rgba(255, 224, 178, 0.22)';
     ctx.lineWidth = 2;
     for (let r = axleRadius + 12; r < spoolRadius - 12; r += 9) {
@@ -547,7 +590,6 @@
       ctx.stroke();
     }
 
-    // Bobbin alignment pointer
     ctx.fillStyle = bobbinMech.isAligned ? '#6fcf97' : '#ffe8c6';
     ctx.beginPath();
     ctx.moveTo(spoolRadius + 14, 0);
@@ -556,14 +598,12 @@
     ctx.closePath();
     ctx.fill();
 
-    // Crank Arm
     ctx.fillStyle = '#cfa06b';
     ctx.strokeStyle = '#4a321d';
     ctx.lineWidth = 2;
     ctx.fillRect(0, -8, crankLength, 16);
     ctx.strokeRect(0, -8, crankLength, 16);
 
-    // Crank Handle
     ctx.beginPath();
     ctx.arc(crankLength, 0, crankHandleRadius, 0, Math.PI * 2);
     ctx.fillStyle = input.hoveredPart === 'crank' || bobbinMech.draggingCrank ? '#ffd18c' : '#e0a96d';
@@ -572,7 +612,6 @@
     ctx.lineWidth = 3;
     ctx.stroke();
 
-    // Central Axle Hub
     ctx.fillStyle = '#2b221c';
     ctx.beginPath();
     ctx.arc(0, 0, axleRadius, 0, Math.PI * 2);
@@ -581,7 +620,6 @@
     ctx.lineWidth = 4;
     ctx.stroke();
 
-    // Axle bolts
     ctx.fillStyle = '#d4a36a';
     for (let i = 0; i < 4; i++) {
       const a = (i * Math.PI) / 2;
@@ -590,9 +628,8 @@
       ctx.fill();
     }
 
-    ctx.restore(); // end rotation
+    ctx.restore();
 
-    // Alignment status label above mechanism
     ctx.textAlign = 'center';
     ctx.font = '600 15px system-ui, sans-serif';
     ctx.fillStyle = bobbinMech.isAligned ? '#6fcf97' : 'rgba(255, 224, 180, 0.75)';
@@ -601,6 +638,85 @@
       0,
       -outerRadius - 28
     );
+
+    ctx.restore();
+  }
+
+  /**
+   * Draws the visual Momentum & Winding Speed Indicator on the left side of the workshop.
+   */
+  function drawMomentumGauge() {
+    const gx = 90;
+    const gy = 390;
+    const gw = 260;
+    const gh = 22;
+
+    const speed = Math.abs(bobbinMech.angularVelocity);
+    const ratio = clamp(speed / MAX_SPEED, 0, 1);
+    const optMinRatio = OPTIMAL_MIN_SPEED / MAX_SPEED;
+    const optMaxRatio = OPTIMAL_MAX_SPEED / MAX_SPEED;
+
+    ctx.save();
+
+    // Panel background
+    ctx.fillStyle = 'rgba(20, 15, 12, 0.8)';
+    ctx.strokeStyle = 'rgba(255, 214, 165, 0.2)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.roundRect(gx - 16, gy - 42, gw + 32, 92, 8);
+    ctx.fill();
+    ctx.stroke();
+
+    // Title
+    ctx.fillStyle = 'rgba(255, 232, 198, 0.85)';
+    ctx.font = '600 13px system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText('CRANK MOMENTUM', gx, gy - 16);
+
+    // Track
+    ctx.fillStyle = '#140f0c';
+    ctx.fillRect(gx, gy, gw, gh);
+
+    // Optimal zone highlight
+    ctx.fillStyle = 'rgba(111, 207, 151, 0.25)';
+    ctx.fillRect(gx + gw * optMinRatio, gy, gw * (optMaxRatio - optMinRatio), gh);
+
+    // Optimal zone border ticks
+    ctx.strokeStyle = '#6fcf97';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(gx + gw * optMinRatio, gy - 3);
+    ctx.lineTo(gx + gw * optMinRatio, gy + gh + 3);
+    ctx.moveTo(gx + gw * optMaxRatio, gy - 3);
+    ctx.lineTo(gx + gw * optMaxRatio, gy + gh + 3);
+    ctx.stroke();
+
+    // Fill bar color based on status
+    let statusColor = '#828282';
+    let statusText = 'STALLED';
+    if (bobbinMech.momentumStatus === MOMENTUM_STATUS.LOW) {
+      statusColor = '#f2c94c';
+      statusText = 'LOW MOMENTUM';
+    } else if (bobbinMech.momentumStatus === MOMENTUM_STATUS.OPTIMAL) {
+      statusColor = '#6fcf97';
+      statusText = 'OPTIMAL SPEED';
+    } else if (bobbinMech.momentumStatus === MOMENTUM_STATUS.EXCESSIVE) {
+      statusColor = '#eb5757';
+      statusText = 'EXCESSIVE SPEED!';
+    }
+
+    ctx.fillStyle = statusColor;
+    ctx.fillRect(gx, gy + 3, gw * ratio, gh - 6);
+
+    // Status label
+    ctx.fillStyle = statusColor;
+    ctx.font = '700 13px system-ui, sans-serif';
+    ctx.fillText(statusText, gx, gy + gh + 22);
+
+    ctx.fillStyle = 'rgba(255, 232, 198, 0.6)';
+    ctx.textAlign = 'right';
+    ctx.font = '500 12px system-ui, sans-serif';
+    ctx.fillText(`${speed.toFixed(1)} rad/s`, gx + gw, gy + gh + 22);
 
     ctx.restore();
   }
@@ -716,6 +832,7 @@
 
     if (state.current === GAME_STATE.PLAYING || state.current === GAME_STATE.PAUSE) {
       drawKineticBobbin();
+      drawMomentumGauge();
       drawSwitch();
       drawHUD();
     }
